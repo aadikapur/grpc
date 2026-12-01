@@ -872,7 +872,7 @@ grpc_call* ClientChannel::CreateCall(
     Slice path, std::optional<Slice> authority, Timestamp deadline,
     bool /*registered_method*/,
     std::optional<absl::FunctionRef<void(Arena*)>> arena_init_function) {
-  auto arena = call_arena_allocator()->MakeArena();
+  RefCountedPtr<Arena> arena = call_arena_allocator()->MakeArena();
   arena->SetContext<grpc_event_engine::experimental::EventEngine>(
       event_engine());
   if (arena_init_function.has_value()) {
@@ -880,7 +880,8 @@ grpc_call* ClientChannel::CreateCall(
   }
   return MakeClientCall(parent_call, propagation_mask, cq, std::move(path),
                         std::move(authority), false, deadline,
-                        compression_options(), std::move(arena), Ref());
+                        compression_options(), std::move(arena), Ref(),
+                        stats_plugin_group_.get());
 }
 
 namespace {
@@ -962,33 +963,37 @@ void ClientChannel::StartCall(UnstartedCallHandler unstarted_handler) {
         return Map(
             // Wait for the resolver result.
             CheckDelayed(self->resolver_data_for_calls_.NextWhen(
-                [wait_for_ready, delay_tracker = CallDelayTracker()](
+                [wait_for_ready, delayed = false](
                     const absl::StatusOr<RefCountedPtr<ConfigSelector>>
                         config_selector) mutable {
-                  bool got_result = false;
-                  // If the resolver reports an error but the call is
-                  // wait_for_ready, keep waiting for the next result
-                  // instead of failing the call.
-                  if (!config_selector.ok()) {
-                    got_result = !wait_for_ready;
-                  } else {
-                    // Not an error.  Make sure we actually have a result.
-                    got_result = *config_selector != nullptr;
-                  }
                   auto* tracer = MaybeGetContext<ClientCallTracer>();
-                  if (!got_result) {
-                    delay_tracker.RecordDelay(tracer,
-                        kDelayTypeResolving, [&config_selector]() {
-                          return config_selector.ok()
-                                     ? std::string(
-                                           "waiting for initial resolver "
-                                           "result")
-                                     : config_selector.status().ToString();
-                        });
-                  } else if (config_selector.ok()) {
-                    delay_tracker.MaybeRecordDelayEnd(tracer);
+                  // Got a result.
+                  if (config_selector.ok() && *config_selector != nullptr) {
+                    if (tracer != nullptr) tracer->MaybeRecordDelayEnd();
+                    return true;
                   }
-                  return got_result;
+                  // Resolver failed and the call is not wait_for_ready:
+                  // fail fast.
+                  if (!config_selector.ok() && !wait_for_ready) {
+                    if (tracer != nullptr && delayed) {
+                      tracer->RecordDelay(kDelayTypeResolving,
+                                          config_selector.status().ToString());
+                      tracer->MaybeRecordDelayEnd();
+                    }
+                    return true;
+                  }
+                  // No result yet, or the resolver failed but the call is
+                  // wait_for_ready: keep waiting for the next result instead
+                  // of failing the call.
+                  if (tracer != nullptr) {
+                    tracer->RecordDelay(
+                        kDelayTypeResolving,
+                        config_selector.ok()
+                            ? std::string("waiting for initial resolver result")
+                            : config_selector.status().ToString());
+                    delayed = true;
+                  }
+                  return false;
                 })),
             // Handle resolver result.
             [self, unstarted_handler](

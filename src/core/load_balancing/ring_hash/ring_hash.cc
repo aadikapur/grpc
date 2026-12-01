@@ -30,6 +30,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "src/core/client_channel/client_channel_internal.h"
@@ -259,34 +260,9 @@ class RingHash final : public LoadBalancingPolicy {
     void RequestConnectionForEndpoint(
         const RefCountedPtr<RingHashEndpoint>& endpoint);
 
-    std::string MakeDelayReason(size_t target_endpoint_index,
-                                size_t first_endpoint_index,
-                                const absl::Status& last_failure,
-                                PickArgs args) const {
-      const RingHashEndpoint::EndpointInfo& target_info =
-          endpoints_[target_endpoint_index];
-      absl::string_view child_reason =
-          "child policy has not yet returned a picker";
-      std::optional<LoadBalancingPolicy::PickResult> child_pick;
-      if (target_info.picker != nullptr) {
-        child_pick.emplace(target_info.picker->Pick(args));
-        auto* queue = std::get_if<PickResult::Queue>(&child_pick->result);
-        if (queue != nullptr && !queue->delay_reason.empty()) {
-          child_reason = queue->delay_reason;
-        }
-      }
-      if (target_endpoint_index == first_endpoint_index) {
-        return absl::StrCat("ring_hash: primary endpoint connecting: ",
-                            child_reason);
-      }
-      if (!last_failure.ok()) {
-        return absl::StrCat(
-            "ring_hash: fallback endpoint connecting: ", child_reason,
-            " (primary endpoint failed: ", last_failure.ToString(), ")");
-      }
-      return absl::StrCat("ring_hash: fallback endpoint connecting: ",
-                          child_reason);
-    }
+    void MaybeModifyDelayReason(bool is_first_index, bool using_random_hash,
+                                const absl::Status* last_failure,
+                                PickResult& child_pick);
 
     RefCountedPtr<RingHash> ring_hash_;
     RefCountedPtr<Ring> ring_;
@@ -384,10 +360,9 @@ RingHash::PickResult RingHash::Picker::Pick(PickArgs args) {
       break;
     }
   }
-  const size_t first_endpoint_index = ring[index].endpoint_index;
   // Find the first endpoint we can use from the selected index.
   if (!using_random_hash) {
-    absl::Status last_failure;
+    const absl::Status* last_failure = nullptr;
     for (size_t i = 0; i < ring.size(); ++i) {
       const auto& entry = ring[(index + i) % ring.size()];
       const auto& endpoint_info = endpoints_[entry.endpoint_index];
@@ -397,13 +372,21 @@ RingHash::PickResult RingHash::Picker::Pick(PickArgs args) {
         case GRPC_CHANNEL_IDLE:
           RequestConnectionForEndpoint(endpoint_info.endpoint);
           [[fallthrough]];
-        case GRPC_CHANNEL_CONNECTING:
-          return PickResult::Queue(
-              kDelayTypeConnecting,
-              MakeDelayReason(entry.endpoint_index, first_endpoint_index,
-                              last_failure, args));
+        case GRPC_CHANNEL_CONNECTING: {
+          PickResult child_pick =
+              endpoint_info.picker == nullptr
+                  ? PickResult::Queue{kDelayTypeConnecting,
+                                      "child policy has not yet returned a "
+                                      "picker"}
+                  : endpoint_info.picker->Pick(args);
+          MaybeModifyDelayReason(/*is_first_index=*/i == 0,
+                                 /*using_random_hash=*/false, last_failure,
+                                 child_pick);
+          return child_pick;
+        }
         case GRPC_CHANNEL_TRANSIENT_FAILURE:
-          last_failure = endpoint_info.status;
+          last_failure = &endpoint_info.status;
+          break;
         default:
           break;
       }
@@ -413,7 +396,7 @@ RingHash::PickResult RingHash::Picker::Pick(PickArgs args) {
     // find, triggering at most one endpoint to attempt connecting.
     bool requested_connection = has_endpoint_in_connecting_state_;
     std::optional<size_t> connecting_endpoint_index;
-    absl::Status last_failure;
+    const absl::Status* last_failure = nullptr;
     for (size_t i = 0; i < ring.size(); ++i) {
       const auto& entry = ring[(index + i) % ring.size()];
       const auto& endpoint_info = endpoints_[entry.endpoint_index];
@@ -429,23 +412,25 @@ RingHash::PickResult RingHash::Picker::Pick(PickArgs args) {
         requested_connection = true;
         connecting_endpoint_index = entry.endpoint_index;
       }
-      // Store the last failure before the queued RPC.
-      if (!connecting_endpoint_index.has_value() &&
-          endpoint_info.state == GRPC_CHANNEL_TRANSIENT_FAILURE) {
-        last_failure = endpoint_info.status;
+      if (endpoint_info.state == GRPC_CHANNEL_TRANSIENT_FAILURE) {
+        last_failure = &endpoint_info.status;
       }
     }
-    if (requested_connection) {
-      return PickResult::Queue(
-          kDelayTypeConnecting,
-          MakeDelayReason(
-              connecting_endpoint_index.value_or(first_endpoint_index),
-              first_endpoint_index, last_failure, args));
+    if (connecting_endpoint_index.has_value()) {
+      const auto& endpoint_info = endpoints_[*connecting_endpoint_index];
+      PickResult result =
+          endpoint_info.picker == nullptr
+              ? PickResult::Queue{kDelayTypeConnecting,
+                                  "child policy has not yet returned a picker"}
+              : endpoint_info.picker->Pick(args);
+      MaybeModifyDelayReason(/*is_first_index=*/false,
+                             /*using_random_hash=*/true, last_failure, result);
+      return result;
     }
   }
   std::string message = absl::StrCat(
       "ring hash cannot find a connected endpoint; first failure: ",
-      endpoints_[first_endpoint_index].status.message());
+      endpoints_[ring[index].endpoint_index].status.message());
   if (!resolution_note_.empty()) {
     absl::StrAppend(&message, " (", resolution_note_, ")");
   }
@@ -459,6 +444,30 @@ void RingHash::Picker::RequestConnectionForEndpoint(
       endpoint->RequestConnectionLocked();
     }
   });
+}
+
+void RingHash::Picker::MaybeModifyDelayReason(bool is_first_index,
+                                              bool using_random_hash,
+                                              const absl::Status* last_failure,
+                                              PickResult& child_pick) {
+  auto* queue = std::get_if<PickResult::Queue>(&child_pick.result);
+  if (queue == nullptr) return;
+  absl::string_view prefix;
+  if (using_random_hash) {
+    prefix = "ring_hash: random endpoint connecting";
+  } else if (is_first_index) {
+    prefix = "ring_hash: primary endpoint connecting";
+  } else {
+    prefix = "ring_hash: fallback endpoint connecting";
+  }
+  if (last_failure != nullptr && !last_failure->ok()) {
+    // last_failure->message() already includes the subchannel status code.
+    queue->delay_reason = absl::StrCat(
+        prefix, " (recent endpoint failure: ", last_failure->message(),
+        "): ", queue->delay_reason);
+  } else {
+    queue->delay_reason = absl::StrCat(prefix, ": ", queue->delay_reason);
+  }
 }
 
 //
